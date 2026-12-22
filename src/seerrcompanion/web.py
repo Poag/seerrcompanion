@@ -41,14 +41,16 @@ a{color:var(--acc)}.bar{margin:8px 0;min-height:34px}button:disabled{opacity:.4;
 table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:6px 4px;border-bottom:1px solid var(--line)}
 nav{display:flex;gap:16px;align-items:center;margin-bottom:8px}nav a{text-decoration:none;color:var(--mut)}nav a.on{color:var(--fg);font-weight:600}nav form{margin-left:auto}
 .filters{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}.filters a{padding:2px 10px;border:1px solid var(--line);border-radius:99px;text-decoration:none}.filters a.on{background:var(--acc);color:var(--bg);border-color:var(--acc)}
-.wrap{overflow-x:auto}.tag{padding:1px 8px;border-radius:99px;border:1px solid var(--line);white-space:nowrap}.ok{color:var(--acc);border-color:var(--acc)}.bad{color:var(--bad);border-color:var(--bad)}
+main.wide{max-width:1200px}th a{color:inherit;text-decoration:none;white-space:nowrap}
+.stats{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}.stats div{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 14px}.stats b{display:block;font-size:18px}.stats small{color:var(--mut)}
+td.num{text-align:right;white-space:nowrap}.wrap{overflow-x:auto}.tag{padding:1px 8px;border-radius:99px;border:1px solid var(--line);white-space:nowrap}.ok{color:var(--acc);border-color:var(--acc)}.bad{color:var(--bad);border-color:var(--bad)}
 """
 
 
-def _page(title: str, body: str) -> HTMLResponse:
+def _page(title: str, body: str, wide: bool = False) -> HTMLResponse:
     return HTMLResponse(
         f"<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
-        f"<link rel=icon type=image/svg+xml href=/icon.svg><title>{html.escape(title)}</title><style>{CSS}</style><main>{body}</main></html>"
+        f"<link rel=icon type=image/svg+xml href=/icon.svg><title>{html.escape(title)}</title><style>{CSS}</style><main{' class=wide' if wide else ''}>{body}</main></html>"
     )
 
 
@@ -83,8 +85,51 @@ FILTERS = (
     ("unwatched", "Not watched", lambda r: r.watched == "not watched"),
     ("flagged", "Flagged", lambda r: r.flag == "flagged"),
 )
+# key, header, sort value (None sorts last either way), direction of the first click
+COLUMNS = (
+    ("title", "Title", lambda r: r.title.casefold(), "asc"),
+    ("user", "User", lambda r: r.user_name.casefold(), "asc"),
+    ("seasons", "Seasons", lambda r: r.seasons or None, "asc"),
+    ("status", "Status", lambda r: r.status, "asc"),
+    ("available", "Available", lambda r: r.availability, "asc"),
+    ("watched", "Watched", lambda r: None if r.watched == "n/a" else r.watched, "asc"),
+    ("size", "Size", lambda r: r.size, "desc"),
+    ("plays", "Plays", lambda r: r.plays, "desc"),
+    ("last", "Last played", lambda r: r.last_played, "desc"),
+    ("requested", "Requested", lambda r: r.created, "desc"),
+)
 PAGE_SIZE = 50
 MAX_BULK = 100
+
+
+def _sorted(rows: list, key: str, descending: bool) -> list:
+    value = {k: fn for k, _, fn, _ in COLUMNS}[key]
+    known = sorted((r for r in rows if value(r) is not None), key=value, reverse=descending)
+    return known + [r for r in rows if value(r) is None]
+
+
+def _size(n: int | None) -> str:
+    if n is None:
+        return "-"
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.2f} TB"
+
+
+def _summary(rows: list) -> str:
+    """Totals for the rows shown; a title requested twice is counted once."""
+    titles = list({r.media_id: r for r in rows}.values())
+    sized = [r for r in titles if r.size is not None]
+    unplayed = [r for r in sized if r.plays == 0]
+    cards = [(str(len(rows)), "requests"), (str(len(titles)), "titles")]
+    if sized:
+        cards += [
+            (_size(sum(r.size for r in sized)), f"on disk ({len(sized)} titles)"),
+            (_size(sum(r.size for r in unplayed)), f"never played ({len(unplayed)} titles)"),
+        ]
+    return "<div class=stats>" + "".join(f"<div><b>{v}</b><small>{k}</small></div>" for v, k in cards) + "</div>"
 
 
 def _ts(epoch: float) -> str:
@@ -208,15 +253,22 @@ def create_app(companion: Companion) -> Starlette:
         key = request.query_params.get("f", "all")
         flt = {k: fn for k, _, fn in FILTERS}.get(key, FILTERS[0][2])
         key = key if any(key == k for k, _, _ in FILTERS) else "all"
-        shown = [r for r in rows if flt(r)]
+        sort = request.query_params.get("s", "requested")
+        sort = sort if any(sort == c[0] for c in COLUMNS) else "requested"
+        direction = request.query_params.get("d")
+        if direction not in ("asc", "desc"):
+            direction = next(c[3] for c in COLUMNS if c[0] == sort)
+        order = f"&s={sort}&d={direction}"
+        shown = _sorted([r for r in rows if flt(r)], sort, direction == "desc")
         pages = max(1, -(-len(shown) // PAGE_SIZE))
         try:
             page = min(max(int(request.query_params.get("p", "1")), 1), pages)
         except ValueError:
             page = 1
         out.append("<div class=filters>" + "".join(
-            f"<a href='/requests?f={k}'{' class=on' if k == key else ''}>{label} ({sum(1 for r in rows if fn(r))})</a>"
+            f"<a href='/requests?f={k}{order}'{' class=on' if k == key else ''}>{label} ({sum(1 for r in rows if fn(r))})</a>"
             for k, label, fn in FILTERS) + "</div>")
+        out.append(_summary(shown))
         token = csrf(session)
         notice, err = request.query_params.get("m"), request.query_params.get("err")
         if notice:
@@ -225,12 +277,20 @@ def create_app(companion: Companion) -> Starlette:
             out.append(f'<div class="msg err">{html.escape(err)}</div>')
         out.append(
             f"<form method=post action=/requests/delete id=bulk><input type=hidden name=csrf value={token}>"
-            f"<input type=hidden name=back value='/requests?f={key}&p={page}'>"
+            f"<input type=hidden name=back value='/requests?f={key}&p={page}{order}'>"
             "<div class=bar><button class=del id=delsel disabled "
             "onclick=\"return confirm('Delete the '+document.querySelectorAll('.pick:checked').length+' selected title(s) and their files?')\">"
             "Delete selected</button> <span id=count></span></div>"
         )
-        out.append("<div class=wrap><table><tr><th><input type=checkbox id=all aria-label='Select all on this page'><th>Title<th>User<th>Seasons<th>Status<th>Available<th>Watched<th>Requested</tr>")
+        heads = []
+        for k, label, _, first in COLUMNS:
+            next_dir, mark, aria = first, "", ""
+            if k == sort:
+                next_dir = "asc" if direction == "desc" else "desc"
+                mark = " &#9660;" if direction == "desc" else " &#9650;"
+                aria = f" aria-sort={'descending' if direction == 'desc' else 'ascending'}"
+            heads.append(f"<th{aria}><a href='/requests?f={key}&s={k}&d={next_dir}'>{label}{mark}</a>")
+        out.append("<div class=wrap><table><tr><th><input type=checkbox id=all aria-label='Select all on this page'>" + "".join(heads) + "</tr>")
         base = cfg.seerr_public_url or cfg.seerr_url
         for r in shown[(page - 1) * PAGE_SIZE: page * PAGE_SIZE]:
             watched_cls = {"watched": "tag ok", "not watched": "tag bad"}.get(r.watched, "tag")
@@ -239,7 +299,9 @@ def create_app(companion: Companion) -> Starlette:
                 f"<tr><td><input type=checkbox class=pick name=m value={r.media_id} aria-label='Select {html.escape(r.title)}'>"
                 f"<td><a href='{html.escape(base)}/{'tv' if r.kind == 'tv' else 'movie'}/{r.tmdb_id}'>{html.escape(r.title)}</a>{flag}"
                 f"<td>{html.escape(r.user_name)}<td>{html.escape(_seasons(r.seasons))}<td>{html.escape(r.status)}"
-                f"<td>{html.escape(r.availability)}<td><span class='{watched_cls}'>{html.escape(r.watched)}</span><td>{_ts(r.created)}</tr>"
+                f"<td>{html.escape(r.availability)}<td><span class='{watched_cls}'>{html.escape(r.watched)}</span>"
+                f"<td class=num>{_size(r.size)}<td class=num>{'-' if r.plays is None else r.plays}"
+                f"<td>{_ts(r.last_played) if r.last_played else '-'}<td>{_ts(r.created)}</tr>"
             )
         out.append("</table></div></form>")
         out.append(BULK_JS)
@@ -248,13 +310,15 @@ def create_app(companion: Companion) -> Starlette:
         if pages > 1:
             nav = []
             if page > 1:
-                nav.append(f"<a href='/requests?f={key}&p={page - 1}'>Previous</a>")
+                nav.append(f"<a href='/requests?f={key}&p={page - 1}{order}'>Previous</a>")
             nav.append(f"Page {page} of {pages}")
             if page < pages:
-                nav.append(f"<a href='/requests?f={key}&p={page + 1}'>Next</a>")
+                nav.append(f"<a href='/requests?f={key}&p={page + 1}{order}'>Next</a>")
             out.append("<p>" + " &middot; ".join(nav) + "</p>")
-        out.append("<p><small>Watch state is shown only for approved, available titles and is re-checked every 15 minutes.</small></p>")
-        return _page("Requests", "".join(out))
+        out.append("<p><small>Watch state is shown only for approved, available titles and is re-checked every 15 minutes. "
+                   "Size, plays and last played come from Tautulli, cover the whole title and all users, and are refreshed "
+                   "every 6 hours; after a restart they fill in 50 titles per poll.</small></p>")
+        return _page("Requests", "".join(out), wide=True)
 
     async def bulk_delete(request: Request) -> Response:
         session = session_of(request)

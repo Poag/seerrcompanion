@@ -14,6 +14,14 @@ AVAILABLE = 5
 
 
 @dataclass(frozen=True)
+class MediaStats:
+    """Whole-title figures, across all seasons and users."""
+    size: int | None  # bytes of media files; None if unknown
+    plays: int
+    last_played: float | None
+
+
+@dataclass(frozen=True)
 class Request:
     id: int
     status: int

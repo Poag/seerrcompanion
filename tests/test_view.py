@@ -1,4 +1,5 @@
 import re
+from dataclasses import replace
 
 from starlette.testclient import TestClient
 
@@ -7,6 +8,7 @@ from seerrcompanion.web import create_app
 from test_logic import FakeSeerr, FakeWatch, build, req
 from test_web import login
 from seerrcompanion.store import Store
+from seerrcompanion.models import MediaStats
 
 
 def view(reqs, watched=()):
@@ -127,3 +129,42 @@ def test_bulk_delete_clears_flag_and_dry_run_refuses(tmp_path):
     app.cfg = type(app.cfg)(**{**app.cfg.__dict__, "dry_run": True})
     r = _bulk(c, token, [4])
     assert "Dry+run" in r.headers["location"] or "Dry%20run" in r.headers["location"]
+
+
+def test_stats_filled_in_batches_and_shared_by_title(monkeypatch):
+    monkeypatch.setattr("seerrcompanion.view.STATS_BATCH", 1)
+    reqs = [req(1), req(2)]
+    v, w, _ = view(reqs)
+    calls = []
+    w.stats = lambda r: (calls.append(r.id), MediaStats(1000 * r.id, r.id, None))[1]
+    r1 = replace(reqs[0], rating_key="a")
+    r2 = replace(reqs[1], rating_key="b")
+    v.refresh([r1, r2], now=1000)
+    assert sorted(x.size or 0 for x in v.rows) == [0, 1000]
+    v.refresh([r1, r2], now=1001)
+    assert sorted(x.size for x in v.rows) == [1000, 2000] and calls == [1, 2]
+    v.refresh([r1, r2], now=1002)
+    assert calls == [1, 2]
+
+
+def test_sorting_and_summary(tmp_path):
+    reqs = [replace(req(i, day=i), rating_key=str(i)) for i in (1, 2, 3)]
+    app, *_ = build(reqs, webui_username="admin", webui_password="pw", data_dir=str(tmp_path))
+    sizes = {1: 2 * 1024 ** 3, 2: 5 * 1024 ** 3, 3: None}
+    app.watch.stats = lambda r: MediaStats(sizes[r.id], 0, None)
+    app.run_once()
+    c = TestClient(create_app(app), follow_redirects=False)
+    login(c)
+
+    def order(query):
+        return re.findall(r">Show(\d)</a>", c.get("/requests" + query).text)
+
+    assert order("") == ["3", "2", "1"]
+    assert order("?s=size") == ["2", "1", "3"]
+    assert order("?s=size&d=asc") == ["1", "2", "3"]  # unknown stays last
+    assert order("?s=title") == ["1", "2", "3"]
+    assert order("?s=bogus&d=up") == ["3", "2", "1"]
+    for column in ("user", "seasons", "status", "available", "watched", "plays", "last", "requested"):
+        assert len(order(f"?s={column}")) == 3
+    page = c.get("/requests?s=size").text
+    assert "7.0 GB" in page and "never played (2 titles)" in page and "aria-sort=descending" in page

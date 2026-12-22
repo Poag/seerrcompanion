@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from typing import Protocol
 
-from .models import Request
+from .models import MediaStats, Request
 from .seerr import SeerrClient
 from .tautulli import TautulliClient
 
@@ -30,6 +30,12 @@ class TautulliWatch:
             log.warning("Request %s: no Tautulli user found for %s", req.id, req.user_name)
             return None
         return self._t.play_count_since(user_id, req.kind, req.rating_key, req.created) > 0
+
+    def stats(self, req: Request) -> MediaStats | None:
+        if not req.rating_key:
+            return None
+        plays, last = self._t.plays(req.kind, req.rating_key)
+        return MediaStats(self._t.file_size(req.kind, req.rating_key), plays, last)
 
 
 class SeerrWatch:

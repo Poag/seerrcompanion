@@ -76,3 +76,29 @@ def test_error_message_includes_response_body():
     c = SeerrClient("http://s", "k", httpx.Client(base_url="http://s/api/v1", transport=httpx.MockTransport(handler)))
     with pytest.raises(httpx.HTTPStatusError, match="do not have permission"):
         c.delete_media(1)
+
+
+def test_tautulli_file_size_and_plays():
+    seasons = {"10": ["11", "12"]}
+    sizes = {"11": 300, "12": 200}
+
+    def handler(request):
+        p = request.url.params
+        cmd = p["cmd"]
+        if cmd == "get_metadata":
+            data = {"section_id": "2", "media_info": [{"parts": [{"file_size": "40"}, {"file_size": "2"}]}]}
+        elif cmd == "get_library_media_info":
+            assert p["section_id"] == "2" and p["refresh"] == "true"
+            key = p["rating_key"]
+            if key in seasons:
+                data = {"data": [{"rating_key": k} for k in seasons[key]], "total_file_size": 0}
+            else:
+                data = {"data": [], "total_file_size": sizes[key]}
+        else:
+            data = {"recordsFiltered": 3, "data": [{"started": 1000}]}
+        return httpx.Response(200, json={"response": {"result": "success", "data": data}})
+
+    t = TautulliClient("http://t", "k", httpx.Client(base_url="http://t/api/v2", transport=httpx.MockTransport(handler)))
+    assert t.file_size("movie", "5") == 42
+    assert t.file_size("tv", "10") == 500
+    assert t.plays("tv", "10") == (3, 1000)

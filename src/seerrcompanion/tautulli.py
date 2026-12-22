@@ -35,6 +35,35 @@ class TautulliClient:
                 return self._users[n.lower()]
         return None
 
+    def file_size(self, kind: str, rating_key: str) -> int | None:
+        """Bytes of the title's media files as Plex reports them; None if there are none to count."""
+        meta = self._call("get_metadata", rating_key=rating_key)
+        if not meta:
+            return None
+        if kind == "movie":
+            size = sum(int(p.get("file_size") or 0) for m in meta.get("media_info") or [] for p in m.get("parts") or [])
+            return size or None
+        section = meta.get("section_id")
+        if not section:
+            return None
+
+        def children(key: str, length: int):
+            # refresh: without it Tautulli serves its cached table, which never notices changed files
+            return self._call(
+                "get_library_media_info", section_id=section, rating_key=key, refresh="true", length=length
+            )
+
+        seasons = children(rating_key, 1000).get("data") or []
+        size = sum(int(children(s["rating_key"], 1).get("total_file_size") or 0) for s in seasons)
+        return size or None
+
+    def plays(self, kind: str, rating_key: str) -> tuple[int, float | None]:
+        """(plays by anyone, start time of the latest one)."""
+        key = "rating_key" if kind == "movie" else "grandparent_rating_key"
+        data = self._call("get_history", length=1, order_column="date", order_dir="desc", **{key: rating_key})
+        rows = data.get("data") or []
+        return int(data.get("recordsFiltered") or 0), (rows[0].get("started") if rows else None)
+
     def play_count_since(self, user_id: int, kind: str, rating_key: str, since: datetime) -> int:
         """Plays by `user_id` of the movie / any episode of the show since `since`."""
         key = "rating_key" if kind == "movie" else "grandparent_rating_key"

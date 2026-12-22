@@ -7,15 +7,17 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-from .models import APPROVED, DECLINED, PENDING, Request
+from .models import APPROVED, DECLINED, PENDING, MediaStats, Request
 from .seerr import SeerrClient
 from .store import Store
 from .watch import WatchSource
 
 log = logging.getLogger(__name__)
 RECHECK = 15 * 60
+STATS_RECHECK = 6 * 3600
+STATS_BATCH = 50  # titles looked up per poll, so a big library cannot stall the poller
 
 STATUS = {PENDING: "pending", APPROVED: "approved", DECLINED: "declined"}
 AVAILABILITY = {1: "unknown", 2: "pending", 3: "processing", 4: "partial", 5: "available", 6: "deleted"}
@@ -35,12 +37,16 @@ class Row:
     watched: str  # watched | not watched | unknown | n/a
     created: float
     flag: str | None  # flagged | kept | cleared | purged
+    size: int | None = None  # these three are for the whole title; None until looked up
+    plays: int | None = None
+    last_played: float | None = None
 
 
 class RequestView:
     def __init__(self, seerr: SeerrClient, watch: WatchSource, store: Store):
         self._seerr, self._watch, self._store = seerr, watch, store
         self._cache: dict[int, tuple[str, float]] = {}
+        self._stats: dict[int, tuple[MediaStats | None, float]] = {}  # by media id
         self.rows: list[Row] | None = None  # None until the first refresh finishes
 
     def _title(self, r: Request) -> str:
@@ -67,6 +73,32 @@ class RequestView:
         self._cache[r.id] = (state, now)
         return state
 
+    def _with_stats(self, row: Row) -> Row:
+        stats = self._stats.get(row.media_id, (None, 0))[0]
+        if stats is None or row.availability not in ("available", "partial"):
+            return row
+        return replace(row, size=stats.size, plays=stats.plays, last_played=stats.last_played)
+
+    def _refresh_stats(self, reqs: list[Request], now: float) -> bool:
+        """Look up the stalest titles; only Tautulli can do this. True if anything was looked up."""
+        fetch = getattr(self._watch, "stats", None)
+        if fetch is None:
+            return False
+        due = {
+            r.media_id: r for r in reqs
+            if r.available and r.rating_key
+            and (r.media_id not in self._stats or now - self._stats[r.media_id][1] >= STATS_RECHECK)
+        }
+        batch = sorted(due.values(), key=lambda r: self._stats.get(r.media_id, (None, 0))[1])[:STATS_BATCH]
+        for r in batch:
+            try:
+                stats = fetch(r)
+            except Exception as e:
+                log.warning("Stats lookup failed for request %s: %s: %s", r.id, type(e).__name__, e)
+                stats = self._stats.get(r.media_id, (None, 0))[0]
+            self._stats[r.media_id] = (stats, now)
+        return bool(batch)
+
     def refresh(self, reqs: list[Request], now: float | None = None) -> None:
         now = time.time() if now is None else now
         flags = {f["request_id"]: f["state"] for s in ("flagged", "kept", "cleared", "purged") for f in self._store.flagged(s)}
@@ -79,4 +111,6 @@ class RequestView:
             )
             for r in sorted(reqs, key=lambda r: r.created, reverse=True)
         ]
-        self.rows = rows  # single reference swap; readers never see a half-built list
+        self.rows = [self._with_stats(r) for r in rows]  # single reference swap; readers never see a half-built list
+        if self._refresh_stats(reqs, now):
+            self.rows = [self._with_stats(r) for r in rows]
