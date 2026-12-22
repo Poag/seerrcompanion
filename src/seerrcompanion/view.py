@@ -37,9 +37,10 @@ class Row:
     watched: str  # watched | not watched | unknown | n/a
     created: float
     flag: str | None  # flagged | kept | cleared | purged
-    size: int | None = None  # these three are for the whole title; None until looked up
+    size: int | None = None  # these four are for the whole title; None until looked up
     plays: int | None = None
     last_played: float | None = None
+    last_user: str | None = None
 
 
 class RequestView:
@@ -77,7 +78,7 @@ class RequestView:
         stats = self._stats.get(row.media_id, (None, 0))[0]
         if stats is None or row.availability not in ("available", "partial"):
             return row
-        return replace(row, size=stats.size, plays=stats.plays, last_played=stats.last_played)
+        return replace(row, size=stats.size, plays=stats.plays, last_played=stats.last_played, last_user=stats.last_user)
 
     def _refresh_stats(self, reqs: list[Request], now: float) -> bool:
         """Look up the stalest titles; only Tautulli can do this. True if anything was looked up."""

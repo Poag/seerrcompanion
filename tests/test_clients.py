@@ -95,10 +95,10 @@ def test_tautulli_file_size_and_plays():
             else:
                 data = {"data": [], "total_file_size": sizes[key]}
         else:
-            data = {"recordsFiltered": 3, "data": [{"started": 1000}]}
+            data = {"recordsFiltered": 3, "data": [{"started": 1000, "friendly_name": "Sam", "user": "sam1"}]}
         return httpx.Response(200, json={"response": {"result": "success", "data": data}})
 
     t = TautulliClient("http://t", "k", httpx.Client(base_url="http://t/api/v2", transport=httpx.MockTransport(handler)))
     assert t.file_size("movie", "5") == 42
     assert t.file_size("tv", "10") == 500
-    assert t.plays("tv", "10") == (3, 1000)
+    assert t.plays("tv", "10") == (3, 1000, "Sam")

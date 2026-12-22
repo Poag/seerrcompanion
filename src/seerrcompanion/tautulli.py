@@ -57,12 +57,13 @@ class TautulliClient:
         size = sum(int(children(s["rating_key"], 1).get("total_file_size") or 0) for s in seasons)
         return size or None
 
-    def plays(self, kind: str, rating_key: str) -> tuple[int, float | None]:
-        """(plays by anyone, start time of the latest one)."""
+    def plays(self, kind: str, rating_key: str) -> tuple[int, float | None, str | None]:
+        """(plays by anyone, start time of the latest one, who played it)."""
         key = "rating_key" if kind == "movie" else "grandparent_rating_key"
         data = self._call("get_history", length=1, order_column="date", order_dir="desc", **{key: rating_key})
         rows = data.get("data") or []
-        return int(data.get("recordsFiltered") or 0), (rows[0].get("started") if rows else None)
+        last = rows[0] if rows else {}
+        return int(data.get("recordsFiltered") or 0), last.get("started"), last.get("friendly_name") or last.get("user")
 
     def play_count_since(self, user_id: int, kind: str, rating_key: str, since: datetime) -> int:
         """Plays by `user_id` of the movie / any episode of the show since `since`."""

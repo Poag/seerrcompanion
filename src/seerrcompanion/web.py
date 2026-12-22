@@ -10,7 +10,7 @@ import secrets
 import time
 from datetime import datetime
 from importlib import resources
-from urllib.parse import parse_qs, quote
+from urllib.parse import parse_qs, quote, urlencode
 
 import httpx
 from starlette.applications import Starlette
@@ -41,7 +41,7 @@ a{color:var(--acc)}.bar{margin:8px 0;min-height:34px}button:disabled{opacity:.4;
 table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:6px 4px;border-bottom:1px solid var(--line)}
 nav{display:flex;gap:16px;align-items:center;margin-bottom:8px}nav a{text-decoration:none;color:var(--mut)}nav a.on{color:var(--fg);font-weight:600}nav form{margin-left:auto}
 .filters{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}.filters a{padding:2px 10px;border:1px solid var(--line);border-radius:99px;text-decoration:none}.filters a.on{background:var(--acc);color:var(--bg);border-color:var(--acc)}
-main.wide{max-width:1200px}th a{color:inherit;text-decoration:none;white-space:nowrap}
+main.wide{max-width:1500px}main.wide td:last-child{white-space:nowrap}tr.colf td{padding:4px}tr.colf select,tr.colf input{width:100%;min-width:72px;margin:0;padding:3px;font-size:13px}th a{color:inherit;text-decoration:none;white-space:nowrap}
 .stats{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}.stats div{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 14px}.stats b{display:block;font-size:18px}.stats small{color:var(--mut)}
 td.num{text-align:right;white-space:nowrap}.wrap{overflow-x:auto}.tag{padding:1px 8px;border-radius:99px;border:1px solid var(--line);white-space:nowrap}.ok{color:var(--acc);border-color:var(--acc)}.bad{color:var(--bad);border-color:var(--bad)}
 """
@@ -59,7 +59,8 @@ BULK_JS = """<script>
 function picks(){return document.querySelectorAll('.pick')}
 function upd(){var n=document.querySelectorAll('.pick:checked').length;btn.disabled=!n;cnt.textContent=n?n+' selected':''}
 if(all)all.addEventListener('change',function(){picks().forEach(function(c){c.checked=all.checked});upd()});
-picks().forEach(function(c){c.addEventListener('change',upd)});upd()})();
+picks().forEach(function(c){c.addEventListener('change',upd)});upd();
+document.querySelectorAll('select[form=colfilter]').forEach(function(s){s.addEventListener('change',function(){s.form.requestSubmit()})})})();
 </script>"""
 
 
@@ -85,20 +86,48 @@ FILTERS = (
     ("unwatched", "Not watched", lambda r: r.watched == "not watched"),
     ("flagged", "Flagged", lambda r: r.flag == "flagged"),
 )
+KINDS = {"tv": "Series", "movie": "Film"}
+GB = 1024 ** 3
 # key, header, sort value (None sorts last either way), direction of the first click
 COLUMNS = (
     ("title", "Title", lambda r: r.title.casefold(), "asc"),
-    ("user", "User", lambda r: r.user_name.casefold(), "asc"),
+    ("type", "Type", lambda r: KINDS.get(r.kind, r.kind), "asc"),
+    ("user", "Requester", lambda r: r.user_name.casefold(), "asc"),
     ("seasons", "Seasons", lambda r: r.seasons or None, "asc"),
     ("status", "Status", lambda r: r.status, "asc"),
     ("available", "Available", lambda r: r.availability, "asc"),
-    ("watched", "Watched", lambda r: None if r.watched == "n/a" else r.watched, "asc"),
+    ("watched", "Watched by requester", lambda r: None if r.watched == "n/a" else r.watched, "asc"),
     ("size", "Size", lambda r: r.size, "desc"),
     ("plays", "Plays", lambda r: r.plays, "desc"),
     ("last", "Last played", lambda r: r.last_played, "desc"),
+    ("lastby", "Last played by", lambda r: r.last_user.casefold() if r.last_user else None, "asc"),
     ("requested", "Requested", lambda r: r.created, "desc"),
 )
 PAGE_SIZE = 50
+# Column filters with fixed choices: key -> ((value, label, test(row, now)), ...)
+RANGES = {
+    "size": tuple((str(n), f"over {n} GB", lambda r, now, n=n: r.size is not None and r.size > n * GB) for n in (1, 5, 10, 50)),
+    "plays": (
+        ("never", "never", lambda r, now: r.plays == 0),
+        ("any", "1 or more", lambda r, now: bool(r.plays)),
+    ),
+    "last": (
+        ("month", "last 30 days", lambda r, now: r.last_played is not None and now - r.last_played <= 30 * 86400),
+        ("old", "over 6 months ago", lambda r, now: r.last_played is not None and now - r.last_played > 182 * 86400),
+        ("never", "never", lambda r, now: r.plays == 0),
+    ),
+}
+# Column filters whose choices are the values present: key -> displayed value of a row
+CHOICES = {
+    "type": lambda r: KINDS.get(r.kind, r.kind),
+    "user": lambda r: r.user_name,
+    "seasons": lambda r: _seasons(r.seasons),
+    "status": lambda r: r.status,
+    "available": lambda r: r.availability,
+    "watched": lambda r: r.watched,
+    "lastby": lambda r: r.last_user or "",
+    "requested": lambda r: datetime.fromtimestamp(r.created).strftime("%Y"),
+}
 MAX_BULK = 100
 
 
@@ -130,6 +159,36 @@ def _summary(rows: list) -> str:
             (_size(sum(r.size for r in unplayed)), f"never played ({len(unplayed)} titles)"),
         ]
     return "<div class=stats>" + "".join(f"<div><b>{v}</b><small>{k}</small></div>" for v, k in cards) + "</div>"
+
+
+def _column_filter(rows: list, chosen: dict[str, str], now: float) -> list:
+    """Rows matching every column filter; `title` is a substring, the rest are exact choices."""
+    for key, want in chosen.items():
+        if key == "title":
+            rows = [r for r in rows if want.casefold() in r.title.casefold()]
+        elif key in CHOICES:
+            rows = [r for r in rows if CHOICES[key](r) == want]
+        else:
+            test = next((t for v, _, t in RANGES[key] if v == want), None)
+            rows = [r for r in rows if test(r, now)] if test else rows
+    return rows
+
+
+def _filter_cell(key: str, label: str, rows: list, chosen: dict[str, str]) -> str:
+    current = chosen.get(key, "")
+    name = f"form=colfilter name=c_{key} aria-label='Filter by {label.lower()}'"
+    if key == "title":
+        return f"<input {name} value='{html.escape(current)}' placeholder=Search>"
+    if key in CHOICES:
+        values = {CHOICES[key](r) for r in rows} - {""}
+        if current:
+            values.add(current)  # keep the choice visible even if nothing has it any more
+        options = [(v, v) for v in sorted(values, key=str.casefold)]
+    else:
+        options = [(v, text) for v, text, _ in RANGES[key]]
+    return f"<select {name}><option value=''>All</option>" + "".join(
+        f"<option value='{html.escape(v)}'{' selected' if v == current else ''}>{html.escape(text)}</option>"
+        for v, text in options) + "</select>"
 
 
 def _ts(epoch: float) -> str:
@@ -258,15 +317,22 @@ def create_app(companion: Companion) -> Starlette:
         direction = request.query_params.get("d")
         if direction not in ("asc", "desc"):
             direction = next(c[3] for c in COLUMNS if c[0] == sort)
-        order = f"&s={sort}&d={direction}"
-        shown = _sorted([r for r in rows if flt(r)], sort, direction == "desc")
+        chosen = {k: v for k, *_ in COLUMNS if (v := request.query_params.get(f"c_{k}"))}
+        columns = {f"c_{k}": v for k, v in chosen.items()}
+
+        def url(**change) -> str:
+            """A link to this page with the current filters and sort, changed as given; safe in an attribute."""
+            return html.escape("/requests?" + urlencode({"f": key, "s": sort, "d": direction, **columns, **change}))
+
+        matching = _column_filter(rows, chosen, time.time())
+        shown = _sorted([r for r in matching if flt(r)], sort, direction == "desc")
         pages = max(1, -(-len(shown) // PAGE_SIZE))
         try:
             page = min(max(int(request.query_params.get("p", "1")), 1), pages)
         except ValueError:
             page = 1
         out.append("<div class=filters>" + "".join(
-            f"<a href='/requests?f={k}{order}'{' class=on' if k == key else ''}>{label} ({sum(1 for r in rows if fn(r))})</a>"
+            f"<a href='{url(f=k)}'{' class=on' if k == key else ''}>{label} ({sum(1 for r in matching if fn(r))})</a>"
             for k, label, fn in FILTERS) + "</div>")
         out.append(_summary(shown))
         token = csrf(session)
@@ -275,12 +341,16 @@ def create_app(companion: Companion) -> Starlette:
             out.append(f'<div class="msg">{html.escape(notice)}</div>')
         if err:
             out.append(f'<div class="msg err">{html.escape(err)}</div>')
+        out.append("<form method=get action=/requests id=colfilter>" + "".join(
+            f"<input type=hidden name={k} value='{v}'>" for k, v in (("f", key), ("s", sort), ("d", direction))) + "</form>")
         out.append(
             f"<form method=post action=/requests/delete id=bulk><input type=hidden name=csrf value={token}>"
-            f"<input type=hidden name=back value='/requests?f={key}&p={page}{order}'>"
+            f"<input type=hidden name=back value='{url(p=page)}'>"
             "<div class=bar><button class=del id=delsel disabled "
             "onclick=\"return confirm('Delete the '+document.querySelectorAll('.pick:checked').length+' selected title(s) and their files?')\">"
-            "Delete selected</button> <span id=count></span></div>"
+            "Delete selected</button> <button form=colfilter>Apply filters</button> "
+            + (f"<a href='/requests?f={key}&amp;s={sort}&amp;d={direction}'>Clear filters</a> " if chosen else "")
+            + "<span id=count></span></div>"
         )
         heads = []
         for k, label, _, first in COLUMNS:
@@ -289,8 +359,9 @@ def create_app(companion: Companion) -> Starlette:
                 next_dir = "asc" if direction == "desc" else "desc"
                 mark = " &#9660;" if direction == "desc" else " &#9650;"
                 aria = f" aria-sort={'descending' if direction == 'desc' else 'ascending'}"
-            heads.append(f"<th{aria}><a href='/requests?f={key}&s={k}&d={next_dir}'>{label}{mark}</a>")
+            heads.append(f"<th{aria}><a href='{url(s=k, d=next_dir)}'>{label}{mark}</a>")
         out.append("<div class=wrap><table><tr><th><input type=checkbox id=all aria-label='Select all on this page'>" + "".join(heads) + "</tr>")
+        out.append("<tr class=colf><td>" + "".join(f"<td>{_filter_cell(k, label, rows, chosen)}" for k, label, *_ in COLUMNS) + "</tr>")
         base = cfg.seerr_public_url or cfg.seerr_url
         for r in shown[(page - 1) * PAGE_SIZE: page * PAGE_SIZE]:
             watched_cls = {"watched": "tag ok", "not watched": "tag bad"}.get(r.watched, "tag")
@@ -298,10 +369,10 @@ def create_app(companion: Companion) -> Starlette:
             out.append(
                 f"<tr><td><input type=checkbox class=pick name=m value={r.media_id} aria-label='Select {html.escape(r.title)}'>"
                 f"<td><a href='{html.escape(base)}/{'tv' if r.kind == 'tv' else 'movie'}/{r.tmdb_id}'>{html.escape(r.title)}</a>{flag}"
-                f"<td>{html.escape(r.user_name)}<td>{html.escape(_seasons(r.seasons))}<td>{html.escape(r.status)}"
+                f"<td>{KINDS.get(r.kind, r.kind)}<td>{html.escape(r.user_name)}<td>{html.escape(_seasons(r.seasons))}<td>{html.escape(r.status)}"
                 f"<td>{html.escape(r.availability)}<td><span class='{watched_cls}'>{html.escape(r.watched)}</span>"
                 f"<td class=num>{_size(r.size)}<td class=num>{'-' if r.plays is None else r.plays}"
-                f"<td>{_ts(r.last_played) if r.last_played else '-'}<td>{_ts(r.created)}</tr>"
+                f"<td>{_ts(r.last_played) if r.last_played else '-'}<td>{html.escape(r.last_user or '-')}<td>{_ts(r.created)}</tr>"
             )
         out.append("</table></div></form>")
         out.append(BULK_JS)
@@ -310,13 +381,13 @@ def create_app(companion: Companion) -> Starlette:
         if pages > 1:
             nav = []
             if page > 1:
-                nav.append(f"<a href='/requests?f={key}&p={page - 1}{order}'>Previous</a>")
+                nav.append(f"<a href='{url(p=page - 1)}'>Previous</a>")
             nav.append(f"Page {page} of {pages}")
             if page < pages:
-                nav.append(f"<a href='/requests?f={key}&p={page + 1}{order}'>Next</a>")
+                nav.append(f"<a href='{url(p=page + 1)}'>Next</a>")
             out.append("<p>" + " &middot; ".join(nav) + "</p>")
         out.append("<p><small>Watch state is shown only for approved, available titles and is re-checked every 15 minutes. "
-                   "Size, plays and last played come from Tautulli, cover the whole title and all users, and are refreshed "
+                   "Watched by requester counts only plays by the person who asked, since they asked. Size, plays and last played come from Tautulli, cover the whole title and all users, and are refreshed "
                    "every 6 hours; after a restart they fill in 50 titles per poll.</small></p>")
         return _page("Requests", "".join(out), wide=True)
 

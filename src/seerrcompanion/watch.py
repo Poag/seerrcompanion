@@ -34,8 +34,8 @@ class TautulliWatch:
     def stats(self, req: Request) -> MediaStats | None:
         if not req.rating_key:
             return None
-        plays, last = self._t.plays(req.kind, req.rating_key)
-        return MediaStats(self._t.file_size(req.kind, req.rating_key), plays, last)
+        plays, last, user = self._t.plays(req.kind, req.rating_key)
+        return MediaStats(self._t.file_size(req.kind, req.rating_key), plays, last, user)
 
 
 class SeerrWatch:

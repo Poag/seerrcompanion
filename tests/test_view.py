@@ -168,3 +168,32 @@ def test_sorting_and_summary(tmp_path):
         assert len(order(f"?s={column}")) == 3
     page = c.get("/requests?s=size").text
     assert "7.0 GB" in page and "never played (2 titles)" in page and "aria-sort=descending" in page
+
+
+def test_type_last_played_by_and_column_filters(tmp_path):
+    reqs = [replace(req(1, day=1), rating_key="1"), replace(req(2, day=2, kind="movie"), rating_key="2")]
+    app, *_ = build(reqs, webui_username="admin", webui_password="pw", data_dir=str(tmp_path))
+    app.watch.stats = lambda r: (
+        MediaStats(20 * 1024 ** 3, 2, 1000.0, "Sam <x>") if r.id == 1 else MediaStats(1024, 0, None)
+    )
+    app.run_once()
+    c = TestClient(create_app(app), follow_redirects=False)
+    login(c)
+
+    def shown(**params):
+        return re.findall(r">Show(\d)</a>", c.get("/requests", params=params).text)
+
+    page = c.get("/requests").text
+    assert "<td>Series<td>" in page and "<td>Film<td>" in page
+    assert "<td>Sam &lt;x&gt;<td>" in page and "Sam <x>" not in page
+    assert shown(c_type="Film") == ["2"] and shown(c_type="Series") == ["1"]
+    assert shown(c_lastby="Sam <x>") == ["1"]
+    assert shown(c_title="show2") == ["2"]
+    assert shown(c_size="10") == ["1"]
+    assert shown(c_plays="never") == ["2"] and shown(c_plays="any") == ["1"]
+    assert shown(c_last="old") == ["1"] and shown(c_last="never") == ["2"]
+    assert shown(c_status="approved", c_user="u1", c_requested="2026") == ["2", "1"]
+    assert shown(c_type="Film", c_plays="any") == []
+    assert shown(c_size="bogus") == ["2", "1"]
+    kept = c.get("/requests", params={"c_type": "Film", "s": "title"}).text
+    assert "c_type=Film" in kept and "Clear filters" in kept and "All (1)" in kept

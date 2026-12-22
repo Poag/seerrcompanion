@@ -19,6 +19,7 @@ class MediaStats:
     size: int | None  # bytes of media files; None if unknown
     plays: int
     last_played: float | None
+    last_user: str | None = None
 
 
 @dataclass(frozen=True)
